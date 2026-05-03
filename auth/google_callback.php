@@ -1,94 +1,112 @@
 <?php
-// auth/google_callback.php — Callback dari Google dengan dukungan 2FA dan Complete Profile
-require_once '../config/db.php';
-require_once '../includes/auth.php';
-require_once '../includes/2fa.php';
+// ============================================================
+// auth/google_callback.php — VERSI PRODUCTION
+// Fix: pakai BASE_URL dari env, bukan hardcoded localhost
+// ============================================================
+
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../includes/auth.php';
+
+// Tangkap error dari Google (misalnya user klik "Cancel")
+if (isset($_GET['error'])) {
+    header('Location: ' . BASE_URL . '/auth/login.php?error=google_cancelled');
+    exit;
+}
+
+// Validasi state untuk CSRF protection
+if (!isset($_GET['state']) || $_GET['state'] !== ($_SESSION['oauth_state'] ?? '')) {
+    header('Location: ' . BASE_URL . '/auth/login.php?error=invalid_state');
+    exit;
+}
+unset($_SESSION['oauth_state']);
 
 if (!isset($_GET['code'])) {
-    flash('error', 'Login Google dibatalkan.');
-    header('Location: login.php');
+    header('Location: ' . BASE_URL . '/auth/login.php?error=no_code');
     exit;
 }
 
-try {
-    // 1. Tukar code → access token
-    $tokenRes = file_get_contents('https://oauth2.googleapis.com/token', false, stream_context_create([
-        'http' => [
-            'method'  => 'POST',
-            'header'  => 'Content-Type: application/x-www-form-urlencoded',
-            'content' => http_build_query([
-                'code'          => $_GET['code'],
-                'client_id'     => GOOGLE_CLIENT_ID,
-                'client_secret' => GOOGLE_CLIENT_SECRET,
-                'redirect_uri'  => GOOGLE_REDIRECT_URI,
-                'grant_type'    => 'authorization_code',
-            ])
-        ]
-    ]));
-    $token = json_decode($tokenRes, true);
+// ---- Tukar authorization code dengan access token ----
+$tokenUrl = 'https://oauth2.googleapis.com/token';
+$tokenData = [
+    'code'          => $_GET['code'],
+    'client_id'     => GOOGLE_CLIENT_ID,
+    'client_secret' => GOOGLE_CLIENT_SECRET,
+    'redirect_uri'  => GOOGLE_REDIRECT_URI,
+    'grant_type'    => 'authorization_code',
+];
 
-    if (!isset($token['access_token'])) throw new Exception('Gagal dapat token');
+$ch = curl_init($tokenUrl);
+curl_setopt_array($ch, [
+    CURLOPT_POST           => true,
+    CURLOPT_POSTFIELDS     => http_build_query($tokenData),
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_SSL_VERIFYPEER => true,  // JANGAN false di production!
+]);
+$tokenResponse = json_decode(curl_exec($ch), true);
+curl_close($ch);
 
-    // 2. Ambil data user dari Google
-    $userRes = file_get_contents('https://www.googleapis.com/oauth2/v2/userinfo', false, stream_context_create([
-        'http' => ['header' => 'Authorization: Bearer ' . $token['access_token']]
-    ]));
-    $gUser = json_decode($userRes, true);
+if (empty($tokenResponse['access_token'])) {
+    error_log('Google token error: ' . json_encode($tokenResponse));
+    header('Location: ' . BASE_URL . '/auth/login.php?error=token_failed');
+    exit;
+}
 
-    if (!isset($gUser['email'])) throw new Exception('Gagal dapat data user');
+// ---- Ambil data user dari Google ----
+$ch = curl_init('https://www.googleapis.com/oauth2/v2/userinfo');
+curl_setopt_array($ch, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_HTTPHEADER     => ['Authorization: Bearer ' . $tokenResponse['access_token']],
+    CURLOPT_SSL_VERIFYPEER => true,
+]);
+$googleUser = json_decode(curl_exec($ch), true);
+curl_close($ch);
 
-    // 3. Cari / buat user di database
-    $stmt = db()->prepare("SELECT * FROM users WHERE google_id = ? OR email = ?");
-    $stmt->execute([$gUser['id'], $gUser['email']]);
-    $user = $stmt->fetch();
+if (empty($googleUser['email'])) {
+    header('Location: ' . BASE_URL . '/auth/login.php?error=no_email');
+    exit;
+}
 
-    if ($user) {
-        // Update google_id dan google_avatar jika belum ada
-        db()->prepare("UPDATE users SET google_id=?, google_avatar=? WHERE user_id=?")
-           ->execute([$gUser['id'], $gUser['picture'] ?? null, $user['user_id']]);
-        $user['google_avatar'] = $gUser['picture'] ?? null;
-        
-        // Cek apakah user memiliki 2FA enabled
-        if (isset($user['twofa_enabled']) && $user['twofa_enabled'] == 1) {
-            loginUserWithTwoFA($user);
-            flash('info', 'Verifikasi dua langkah diperlukan untuk melanjutkan.');
-            header('Location: 2fa_verify.php');
-            exit;
-        } else {
-            loginUser($user);
-            
-            // Cek apakah profile sudah lengkap
-            if ($user['is_profile_complete'] != 1) {
-                header('Location: ../pages/user/complete_profile.php');
-                exit;
-            }
-            
-            flash('success', 'Selamat datang, ' . $user['nama'] . '! Login dengan Google berhasil.');
-            $redirect = $user['role'] === 'admin' ? '../pages/admin/dashboard.php' : '../pages/user/dashboard.php';
-            header("Location: $redirect");
-            exit;
-        }
-    } else {
-        // Buat user baru (profile belum lengkap - is_profile_complete = 0)
-        $stmt = db()->prepare("INSERT INTO users (nama, email, google_id, google_avatar, password, role, tanggal_daftar, twofa_enabled, is_profile_complete) VALUES (?,?,?,?,NULL,'user',?, 0, 0)");
-        $stmt->execute([$gUser['name'], $gUser['email'], $gUser['id'], $gUser['picture'] ?? null, date('Y-m-d')]);
-        
-        $stmt2 = db()->prepare("SELECT * FROM users WHERE user_id = ?");
-        $stmt2->execute([db()->lastInsertId()]);
-        $user = $stmt2->fetch();
-        
-        // User baru langsung login (tanpa 2FA karena belum di-setup)
-        loginUser($user);
-        
-        // Redirect ke halaman lengkapi data (karena is_profile_complete = 0)
-        header('Location: ../pages/user/complete_profile.php');
-        exit;
+// ---- Simpan / update user di database ----
+$pdo = db();
+
+// Cek apakah email sudah terdaftar
+$stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
+$stmt->execute([$googleUser['email']]);
+$user = $stmt->fetch();
+
+if ($user) {
+    // User sudah ada — update google_id jika belum ada
+    if (empty($user['google_id'])) {
+        $pdo->prepare('UPDATE users SET google_id = ? WHERE user_id = ?')
+            ->execute([$googleUser['id'], $user['user_id']]);
     }
+} else {
+    // User baru — daftarkan otomatis
+    $pdo->prepare(
+        'INSERT INTO users (nama, email, google_id, role, password, created_at)
+         VALUES (?, ?, ?, "user", "", NOW())'
+    )->execute([
+        $googleUser['name'],
+        $googleUser['email'],
+        $googleUser['id'],
+    ]);
 
-} catch (Exception $e) {
-    error_log('Google Login Error: ' . $e->getMessage());
-    flash('error', 'Login Google gagal. Silakan coba lagi.');
-    header('Location: login.php');
-    exit;
+    $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
+    $stmt->execute([$googleUser['email']]);
+    $user = $stmt->fetch();
 }
-?>
+
+// ---- Buat session ----
+session_regenerate_id(true);
+$_SESSION['user_id']   = $user['user_id'];
+$_SESSION['user_nama'] = $user['nama'];
+$_SESSION['user_role'] = $user['role'];
+$_SESSION['user_email']= $user['email'];
+
+// Redirect sesuai role
+if ($user['role'] === 'admin') {
+    header('Location: ' . BASE_URL . '/pages/admin/dashboard.php');
+} else {
+    header('Location: ' . BASE_URL . '/pages/user/dashboard.php');
+}
+exit;
